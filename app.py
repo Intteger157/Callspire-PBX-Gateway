@@ -11,6 +11,7 @@ Admin users (from config.yaml) manage CallerID permissions, SIP peers, AMI,
 and app users via ``/admin``.
 """
 
+import asyncio
 import os
 import re
 import shutil
@@ -24,11 +25,11 @@ from typing import Callable, Optional
 
 import uvicorn
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Header
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse, StreamingResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from auth import (
     authenticate_user,
@@ -49,6 +50,7 @@ from cdr_client import (
     pbx_local_cdr_window,
     normalize_cdr_query_window,
 )
+from call_metrics import apply_hangup_signals, collect_pbx_hangups
 from config import load_config
 import permissions_db
 from pjsip_secrets import get_peer_secret as get_pjsip_peer_secret
@@ -219,9 +221,12 @@ async def lifespan(app: FastAPI):
             flush=True,
         )
 
+    hangup_task = asyncio.create_task(collect_pbx_hangups())
     try:
         yield
     finally:
+        hangup_task.cancel()
+        await asyncio.gather(hangup_task, return_exceptions=True)
         await miko_rest.close()
 
 
@@ -611,6 +616,19 @@ async def _extension_names() -> dict[str, str]:
         return {}
 
 
+class OperatorHangupBody(BaseModel):
+    sip_call_id: str = Field(min_length=1, max_length=255, pattern=r"^\S+$")
+
+
+@app.post("/api/client/operator-hangup", status_code=204)
+async def report_operator_hangup(body: OperatorHangupBody, user: dict = Depends(require_jwt)):
+    extension = _extension_from_token(user).removesuffix("-WS")
+    if not extension:
+        raise HTTPException(403, "PBX extension required")
+    await asyncio.to_thread(permissions_db.save_operator_hangup, body.sip_call_id, extension)
+    return Response(status_code=204)
+
+
 @app.get("/api/admin/cdr-dashboard")
 async def cdr_dashboard(
     start_from: str | None = Query(None, alias="from", description="ISO datetime lower bound"),
@@ -647,6 +665,7 @@ async def cdr_dashboard(
         raise HTTPException(502, f"CDR query error: {exc}") from exc
 
     calls = aggregate_cdr_calls(records, set(ext_names))
+    await asyncio.to_thread(apply_hangup_signals, calls, records, set(ext_names))
     return {
         "result": True,
         "calls": calls,

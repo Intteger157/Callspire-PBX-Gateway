@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from call_metrics import call_timing
 from pjsip_secrets import _resolve_docker
 
 _PHONE_CID_RE = re.compile(r"^\+?\d{5,15}$")
@@ -154,6 +155,7 @@ def _row_from_sqlite(row: sqlite3.Row, trunk_callerids: dict[str, str]) -> dict:
         "caller_id": caller_id,
         "start": row["start"] or "",
         "answer": row["answer"] or "",
+        "endtime": (row["endtime"] if "endtime" in row.keys() else "") or "",
         "duration": row["duration"] or 0,
         "billsec": row["billsec"] or 0,
         "disposition": row["disposition"] or "",
@@ -161,6 +163,7 @@ def _row_from_sqlite(row: sqlite3.Row, trunk_callerids: dict[str, str]) -> dict:
         "linkedid": row["linkedid"] or "",
         "trunk": trunk_id,
         "src_call_id": row["src_call_id"] or "",
+        "dst_call_id": (row["dst_call_id"] if "dst_call_id" in row.keys() else "") or "",
         "work_completed": (row["work_completed"] if "work_completed" in keys else "") or "",
         "appname": (row["appname"] if "appname" in keys else "") or "",
         "src_chan": (row["src_chan"] if "src_chan" in keys else "") or "",
@@ -276,6 +279,7 @@ def aggregate_cdr_calls(rows: list[dict], known_exts: set[str]) -> list[dict]:
         groups[key].append(row)
 
     calls: list[dict] = []
+    extensions = {ext.removesuffix("-WS") for ext in known_exts}
     for key in order:
         legs = groups[key]
         # Bootstrap legs from click-to-call are noise for party detection.
@@ -323,6 +327,7 @@ def aggregate_cdr_calls(rows: list[dict], known_exts: set[str]) -> list[dict]:
             "",
         )
         ext = ext.removesuffix("-WS")
+        wait_sec, talk_sec = call_timing(real, direction, phone, extensions)
         calls.append({
             "linkedid": key if not key.startswith("__row") else "",
             "start": min(starts) if starts else "",
@@ -332,6 +337,9 @@ def aggregate_cdr_calls(rows: list[dict], known_exts: set[str]) -> list[dict]:
             "answered": answered,
             "billsec": billsec if answered else 0,
             "duration": duration,
+            "wait_sec": wait_sec,
+            "talk_sec": talk_sec if talk_sec is not None else (billsec if answered else 0),
+            "hangup_by": "unknown",
             "device": _device_for_ext(legs, ext),
             "trunk": trunk,
         })
@@ -631,6 +639,7 @@ async def query_cdr_rest(
                     "caller_id": caller_id,
                     "start": row.get("start") or "",
                     "answer": row.get("answer") or "",
+                    "endtime": row.get("endtime") or "",
                     "duration": int(row.get("duration") or 0),
                     "billsec": int(row.get("billsec") or 0),
                     "disposition": row.get("disposition") or "",
@@ -638,6 +647,7 @@ async def query_cdr_rest(
                     "linkedid": row.get("linkedid") or "",
                     "trunk": trunk_id,
                     "src_call_id": row.get("src_call_id") or "",
+                    "dst_call_id": row.get("dst_call_id") or "",
                     "work_completed": row.get("work_completed") or "",
                     "appname": row.get("appname") or "",
                     "src_chan": row.get("src_chan") or "",

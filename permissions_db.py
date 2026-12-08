@@ -24,6 +24,13 @@ def init_db(db_path: str | None = None) -> None:
 
     conn = sqlite3.connect(_DB_PATH)
     conn.executescript("""
+        CREATE TABLE IF NOT EXISTS call_end_signals (
+            source TEXT NOT NULL,
+            call_key TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            PRIMARY KEY (source, call_key, endpoint)
+        );
+
         CREATE TABLE IF NOT EXISTS callerid_permissions (
             id        INTEGER PRIMARY KEY AUTOINCREMENT,
             extension TEXT    NOT NULL,
@@ -271,6 +278,55 @@ def _conn() -> sqlite3.Connection:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def save_pbx_hangup(linkedid: str, channel: str) -> None:
+    _save_call_end_signal("cel", linkedid, channel)
+
+
+def save_operator_hangup(call_id: str, extension: str) -> None:
+    _save_call_end_signal("client", call_id, extension)
+
+
+def _save_call_end_signal(source: str, call_key: str, endpoint: str) -> None:
+    conn = _conn()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO call_end_signals (source, call_key, endpoint) VALUES (?, ?, ?)",
+                (source, call_key, endpoint),
+            )
+    finally:
+        conn.close()
+
+
+def get_pbx_hangup_channels(linkedids) -> dict[str, set[str]]:
+    return _get_call_end_signals("cel", linkedids)
+
+
+def get_operator_hangups(call_ids) -> dict[str, set[str]]:
+    return _get_call_end_signals("client", call_ids)
+
+
+def _get_call_end_signals(source: str, keys) -> dict[str, set[str]]:
+    keys = list(keys)
+    result: dict[str, set[str]] = {}
+    if not keys:
+        return result
+    conn = _conn()
+    try:
+        for index in range(0, len(keys), 500):
+            batch = keys[index:index + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT call_key, endpoint FROM call_end_signals WHERE source = ? AND call_key IN ({placeholders})",
+                [source, *batch],
+            )
+            for call_key, endpoint in rows:
+                result.setdefault(call_key, set()).add(endpoint)
+    finally:
+        conn.close()
+    return result
 
 
 # --------------- CallerID permissions ---------------

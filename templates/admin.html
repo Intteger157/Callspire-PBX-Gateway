@@ -545,6 +545,7 @@
                     <button type="button" class="btn btn-outline btn-sm" onclick="dashResetFilters()">Reset</button>
                     <button type="button" class="btn btn-outline btn-sm" onclick="loadDashboard()">&#10227; Refresh</button>
                     <button type="button" class="btn btn-outline btn-sm" onclick="dashExportCsv()">Export CSV</button>
+                    <button type="button" class="btn btn-outline btn-sm" onclick="dashExportXlsx()">Export Excel</button>
                 </div>
             </div>
 
@@ -4466,19 +4467,211 @@ function dashRenderTable(calls) {
         : (calls.length ? 'Showing ' + calls.length + ' calls' : '');
 }
 
+const DASH_HANGUP_BY = { client: 'Client', operator: 'Operator', unknown: 'Unknown' };
+
 function dashExportCsv() {
     const calls = dashFiltered();
     const esc = (v) => { v = String(v == null ? '' : v); return /[",\n;]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
-    const lines = [['start', 'extension', 'user_name', 'direction', 'number', 'country', 'device', 'answered', 'talk_sec', 'duration_sec', 'trunk', 'linkedid'].join(',')];
+    const lines = [['start', 'extension', 'user_name', 'direction', 'number', 'country', 'device', 'answered', 'talk_sec', 'duration_sec', 'trunk', 'linkedid', 'wait_sec', 'hangup_by'].join(',')];
     calls.forEach((c) => {
         lines.push([c.start, c.ext, c.extName, c.direction, c.phone,
             c.country ? c.country.label : '', DASH_DEVICE_LABELS[c.device] || c.device,
-            c.answered ? 'yes' : 'no', c.billsec, c.duration, c.trunk, c.linkedid].map(esc).join(','));
+            c.answered ? 'yes' : 'no', c.talk_sec ?? c.billsec, c.duration, c.trunk, c.linkedid, c.wait_sec, c.hangup_by || 'unknown'].map(esc).join(','));
     });
     const blob = new Blob(['﻿' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'calls-dashboard.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+// ---------- XLSX export (no dependencies: SpreadsheetML + stored ZIP) ----------
+const DASH_XLSX_DIR = { outgoing: 'Outgoing', incoming: 'Incoming', internal: 'Internal' };
+const DASH_XLSX_COLS = [
+    { title: 'Date & time', width: 19, value: (c) => (c.start || '').slice(0, 19) },
+    { title: 'Caller name', width: 26, value: (c) => c.extName || c.ext || '' },
+    { title: 'Extension', width: 14, value: (c) => c.ext || '' },
+    { title: 'Client number', width: 18, value: (c) => c.phone || '' },
+    { title: 'Call status', width: 12, value: (c) => c.answered ? 'Success' : 'Failed' },
+    { title: 'Client country', width: 20, value: (c) => c.country && c.country.iso ? c.country.label : '' },
+    { title: 'Direction', width: 12, value: (c) => DASH_XLSX_DIR[c.direction] || c.direction || '' },
+    { title: 'Talk time, sec', width: 14, value: (c) => Number(c.talk_sec ?? c.billsec) || 0 },
+    { title: 'Wait time, sec', width: 14, value: (c) => c.wait_sec },
+    { title: 'Ended by', width: 14, value: (c) => DASH_HANGUP_BY[c.hangup_by] || DASH_HANGUP_BY.unknown },
+];
+
+function dashXmlEsc(v) {
+    return String(v)
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function dashXlsxColName(i) {
+    let n = '';
+    for (i += 1; i > 0; i = Math.floor((i - 1) / 26)) n = String.fromCharCode(65 + (i - 1) % 26) + n;
+    return n;
+}
+
+function dashXlsxSheet(calls) {
+    const lastCol = dashXlsxColName(DASH_XLSX_COLS.length - 1);
+    const cell = (ref, v, style) => {
+        if (v == null) return '';
+        if (typeof v === 'number') return '<c r="' + ref + '"' + style + '><v>' + v + '</v></c>';
+        return '<c r="' + ref + '" t="inlineStr"' + style + '><is><t xml:space="preserve">' + dashXmlEsc(v) + '</t></is></c>';
+    };
+    const rows = [DASH_XLSX_COLS.map((col) => col.title)].concat(
+        calls.map((c) => DASH_XLSX_COLS.map((col) => col.value(c))));
+    const body = rows.map((r, ri) => '<row r="' + (ri + 1) + '">' +
+        r.map((v, ci) => cell(dashXlsxColName(ci) + (ri + 1), v, ri === 0 ? ' s="1"' : '')).join('') +
+        '</row>').join('');
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+        '<cols>' + DASH_XLSX_COLS.map((col, i) =>
+            '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + col.width + '" customWidth="1"/>').join('') + '</cols>' +
+        '<sheetData>' + body + '</sheetData>' +
+        '<autoFilter ref="A1:' + lastCol + rows.length + '"/>' +
+        // Phone numbers and extensions are text on purpose; hide Excel's warning triangles.
+        '<ignoredErrors><ignoredError sqref="A1:' + lastCol + rows.length + '" numberStoredAsText="1"/></ignoredErrors>' +
+        '</worksheet>';
+}
+
+/** Excel sheet names: max 31 chars, no []:*?/\ , unique (case-insensitive). */
+function dashXlsxSheetName(raw, used) {
+    const base = String(raw || 'Sheet').replace(/[\[\]:*?\/\\]/g, ' ').replace(/\s+/g, ' ').replace(/^'+|'+$/g, '').trim().slice(0, 31) || 'Sheet';
+    let name = base, n = 2;
+    while (used.has(name.toLowerCase())) {
+        const suffix = ' (' + n++ + ')';
+        name = base.slice(0, 31 - suffix.length) + suffix;
+    }
+    used.add(name.toLowerCase());
+    return name;
+}
+
+const DASH_CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+        t[i] = c >>> 0;
+    }
+    return t;
+})();
+
+function dashCrc32(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) c = DASH_CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+/** Minimal ZIP writer (STORE, no compression) — enough for an .xlsx package. */
+function dashZip(files) {
+    const enc = new TextEncoder();
+    const parts = [], central = [];
+    let offset = 0;
+    files.forEach(({ name, data }) => {
+        const nameBytes = enc.encode(name);
+        const bytes = typeof data === 'string' ? enc.encode(data) : data;
+        const crc = dashCrc32(bytes);
+        const local = new DataView(new ArrayBuffer(30));
+        local.setUint32(0, 0x04034b50, true);
+        local.setUint16(4, 20, true);
+        local.setUint16(6, 0x0800, true);          // UTF-8 names
+        local.setUint32(14, crc, true);
+        local.setUint32(18, bytes.length, true);
+        local.setUint32(22, bytes.length, true);
+        local.setUint16(26, nameBytes.length, true);
+        parts.push(new Uint8Array(local.buffer), nameBytes, bytes);
+
+        const cen = new DataView(new ArrayBuffer(46));
+        cen.setUint32(0, 0x02014b50, true);
+        cen.setUint16(4, 20, true);
+        cen.setUint16(6, 20, true);
+        cen.setUint16(8, 0x0800, true);
+        cen.setUint32(16, crc, true);
+        cen.setUint32(20, bytes.length, true);
+        cen.setUint32(24, bytes.length, true);
+        cen.setUint16(28, nameBytes.length, true);
+        cen.setUint32(42, offset, true);
+        central.push(new Uint8Array(cen.buffer), nameBytes);
+        offset += 30 + nameBytes.length + bytes.length;
+    });
+    const cenSize = central.reduce((s, p) => s + p.length, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, files.length, true);
+    end.setUint16(10, files.length, true);
+    end.setUint32(12, cenSize, true);
+    end.setUint32(16, offset, true);
+    return new Blob(parts.concat(central, [new Uint8Array(end.buffer)]),
+        { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+
+/** Workbook: "All calls" plus one sheet per user (selected users, or everyone in the slice). */
+function dashBuildXlsx(calls, exts) {
+    const used = new Set();
+    const sheets = [{ name: dashXlsxSheetName('All calls', used), calls }];
+    exts.forEach((ext) => {
+        sheets.push({ name: dashXlsxSheetName(dashExtNames[ext] || ext, used), calls: calls.filter((c) => c.ext === ext) });
+    });
+    const lastCol = dashXlsxColName(DASH_XLSX_COLS.length - 1);
+    const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    const files = [
+        { name: '[Content_Types].xml', data: xmlHead +
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+            '<Default Extension="xml" ContentType="application/xml"/>' +
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+            sheets.map((_, i) => '<Override PartName="/xl/worksheets/sheet' + (i + 1) +
+                '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>').join('') +
+            '</Types>' },
+        { name: '_rels/.rels', data: xmlHead +
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+            '</Relationships>' },
+        { name: 'xl/workbook.xml', data: xmlHead +
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' +
+            sheets.map((sh, i) => '<sheet name="' + dashXmlEsc(sh.name) + '" sheetId="' + (i + 1) + '" r:id="rId' + (i + 1) + '"/>').join('') +
+            '</sheets><definedNames>' +
+            sheets.map((sh, i) => '<definedName name="_xlnm._FilterDatabase" localSheetId="' + i + '" hidden="1">' +
+                dashXmlEsc("'" + sh.name.replace(/'/g, "''") + "'!$A$1:$" + lastCol + '$' + (sh.calls.length + 1)) +
+                '</definedName>').join('') +
+            '</definedNames></workbook>' },
+        { name: 'xl/_rels/workbook.xml.rels', data: xmlHead +
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            sheets.map((_, i) => '<Relationship Id="rId' + (i + 1) +
+                '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet' + (i + 1) + '.xml"/>').join('') +
+            '<Relationship Id="rId' + (sheets.length + 1) +
+                '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+            '</Relationships>' },
+        { name: 'xl/styles.xml', data: xmlHead +
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>' +
+            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+            '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>' +
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+            '</styleSheet>' },
+    ];
+    sheets.forEach((sh, i) => files.push({ name: 'xl/worksheets/sheet' + (i + 1) + '.xml', data: dashXlsxSheet(sh.calls) }));
+    return dashZip(files);
+}
+
+function dashExportXlsx() {
+    const calls = [...dashFiltered()].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+    if (!calls.length) { alert('No calls match the current filters.'); return; }
+    const exts = dashSelExts.size
+        ? [...dashSelExts].sort()
+        : [...new Set(calls.map((c) => c.ext).filter(Boolean))].sort();
+    const blob = dashBuildXlsx(calls, exts);
+    const days = calls.map((c) => (c.start || '').slice(0, 10)).filter(Boolean);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'calls_' + (days.length ? days[0] + '_' + days[days.length - 1] : 'export') + '.xlsx';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
